@@ -1,0 +1,7 @@
+Name: Ghoti.io Bridge-tang-wasm(BRANCH)
+Description: Lets a WebAssembly module define Tang value types and natives
+Version: (VERSION)
+URL: https://github.com/Ghoti-io/bridge-tang-wasm
+Libs: -L(PC_LIB_DIR) -l(SUITE)-(PROJECT)(BRANCH)
+CFlags: -I(PC_INCLUDE_DIR)
+Requires: (REQUIRES)
