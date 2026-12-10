@@ -140,6 +140,7 @@ struct GBTW_Binding {
   bool bound;                 /* the instance is bound to the context */
   bool context_gone;          /* the context's teardown has run */
   GRCORE_EngineId tang_engine;
+  GLTANG_Execution * execution; /* the context's one execution: every persistent the module made is its */
   GLWASM_Store * store;
   GLWASM_Runtime * instance;
   GLWASM_Extern memory;
@@ -1630,8 +1631,24 @@ GLTANG_Library * gbtw_module_library(const GBTW_Module * module) {
 /* Bindings                                                                  */
 /* ------------------------------------------------------------------------- */
 
+/* Releases every persistent the module still holds. Once the context is gone
+ * the execution went with it (and its persistents with that), so the pointer
+ * is not touched; an execution destroyed earlier refuses each release, which
+ * is the same answer. */
+static void persist_release_all(GBTW_Binding * b) {
+  for (size_t i = 0; i < b->persist_count; ++i) {
+    if (b->persist[i].generation != 0) {
+      if (!b->context_gone) {
+        (void)gltang_execution_persistent_release(b->execution, b->persist[i].persistent);
+      }
+      b->persist[i].generation = 0;
+    }
+  }
+}
+
 static void binding_free(GBTW_Binding * b) {
   pending_abandon_from(b, 0);
+  persist_release_all(b);
   if (b->bound && !b->context_gone) {
     (void)glwasm_runtime_unbind_boundary_context(b->instance);
   }
@@ -1673,6 +1690,7 @@ GBTW_Result gbtw_binding_create(GBTW_Module * module, GRCORE_Context * context,
   b->module = gbtw_module_retain(module);
   b->context = context;
   b->tang_engine = tang_engine;
+  b->execution = execution;
   b->grants = grants;
   b->next_generation = 1;
   b->next_suspension_id = 1;

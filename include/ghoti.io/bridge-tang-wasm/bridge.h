@@ -46,8 +46,8 @@
  * call, a token of another binding, a forged token and a released one. The
  * null reference is the token 0. A token dies with its call; to keep a value
  * longer, promote it (`tang.v1` `promote`) to a persistent token, which names
- * a persistent handle of the execution and lives until it is released or the
- * execution ends.
+ * a persistent handle of the execution and lives until the module releases
+ * it, the binding is destroyed, or the execution ends, whichever is first.
  *
  * **Re-entry.** An operation or a native marked resumable may call Tang guest
  * code with the `tang.v1` `call` import. The Wasm invocation is suspended (its
@@ -309,7 +309,10 @@ GBTW_API GLTANG_Library * gbtw_module_library(const GBTW_Module * module);
  *
  * @param module The module; the binding takes a reference.
  * @param context The context the executions run on.
- * @param execution An execution on that context (for Tang's engine id).
+ * @param execution The execution on that context: Tang's engine id is read
+ *   from it, and the persistent handles the module makes are its, released
+ *   with it when the binding is destroyed. It must be the context's own
+ *   execution; nothing here can check that.
  * @param store_policy The store's policy, or NULL.
  * @param grants The ::GBTW_Grant families to link.
  * @param error Receives why instantiation failed; may be NULL.
@@ -354,9 +357,13 @@ GBTW_API GLWASM_Result gbtw_binding_last_failure(const GBTW_Binding * binding);
  * @brief Destroys the binding: abandons its suspensions, unbinds and destroys
  *   the instance and its store, and takes it out of the context's slot.
  *
- * Call it with the context parked, on its owner thread, before the context is
- * destroyed. NULL is a no-op. Persistent tokens the module made name
- * persistent handles of the execution, which the execution frees.
+ * Releases the persistent handles the module's persistent tokens still name
+ * (::gltang_execution_persistent_release), so the values they kept may be
+ * collected; one the module released itself is not released twice. Call it
+ * with the context parked (not running; a paused run is parked), on its owner
+ * thread, before the context is destroyed. It may come before or after
+ * ::gltang_execution_destroy, whose persistents are already gone. NULL is a
+ * no-op.
  */
 GBTW_API void gbtw_binding_destroy(GBTW_Binding * binding);
 

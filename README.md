@@ -34,7 +34,8 @@ that depends on both engines, rather than in either engine.
   that names a handle of the current call. The imports refuse a token of an
   earlier call, of another binding, a forged one and a released one, and a
   module reads the slots and bytes of its own types only. A value kept past
-  its call is promoted to a persistent token and released explicitly.
+  its call is promoted to a persistent token, released explicitly or when
+  the binding is destroyed.
 - **Granted imports.** The `tang.v1` imports come in five families (read,
   create, define, call, persist). A binding links only the families it is
   granted; a module that imports another does not instantiate.
@@ -54,9 +55,11 @@ export follows and every import.
 
 - **An untrusted module in a context of its own.** The binding runs the
   module on the Tang execution's own context and heap, which suits a module
-  trusted with the context's budgets. Running it in a separate context needs
-  a way to keep a Tang value alive across contexts that lang-tang does not
-  offer yet.
+  trusted with the context's budgets. lang-tang can now keep a Tang value
+  alive for another context (runtime-core's cross-heap handle table), but
+  lang-wasm calls a module only on the context that is already running, so
+  nothing yet runs the module's code on a context of its own from inside a
+  Tang operation.
 - **Finalizers.** A Wasm type has no finalizer.
 - **Snapshots across a suspension.** A snapshot taken while a Wasm invocation
   is suspended restores with that operation failing, since the suspended

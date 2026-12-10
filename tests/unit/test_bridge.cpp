@@ -930,6 +930,56 @@ TEST(BridgeTokens, APersistentTokenLivesUntilReleasedAndIsRefusedAfter) {
   gbtw_module_release(module);
 }
 
+TEST(BridgeTokens, DestroyingABindingReleasesThePersistentsItsModuleHolds) {
+  // Tang refuses a snapshot while the execution holds a persistent handle, so
+  // a snapshot of the paused run says whether the module's persistent is still
+  // held: refused while the binding lives, taken once it is destroyed, before
+  // the execution ends.
+  GBTW_Module * module = wasm_bank();
+  ASSERT_NE(module, nullptr);
+  const char * kept = "use bank; use h; bank.keep([1, \"two\"]); h.pause(); k = 0; while (k < 20) { k += 1; }";
+  const char * dropped = "use bank; use h; bank.keep([1, \"two\"]); bank.drop(); h.pause(); k = 0; while (k < 20) { k += 1; }";
+  Options o;
+  o.template_mode = false;
+  {
+    Host host(kept, module, nullptr, o);
+    ASSERT_TRUE(host.made);
+    ASSERT_EQ(host.bound, GBTW_OK);
+    host.run();
+    ASSERT_TRUE(host.paused()) << host.result();
+    GLTANG_Snapshot * snapshot = nullptr;
+    EXPECT_EQ(gltang_snapshot_take(host.execution, &snapshot), GLTANG_ERR_UNSUPPORTED);
+    gbtw_binding_destroy(host.binding);
+    host.binding = nullptr;
+    EXPECT_EQ(gltang_snapshot_take(host.execution, &snapshot), GLTANG_OK);
+    gltang_snapshot_release(snapshot);
+  }
+  {
+    // A persistent the module released itself is not released again.
+    Host host(dropped, module, nullptr, o);
+    ASSERT_TRUE(host.made);
+    host.run();
+    ASSERT_TRUE(host.paused()) << host.result();
+    GLTANG_Snapshot * snapshot = nullptr;
+    EXPECT_EQ(gltang_snapshot_take(host.execution, &snapshot), GLTANG_OK);
+    gltang_snapshot_release(snapshot);
+    gbtw_binding_destroy(host.binding);
+    host.binding = nullptr;
+  }
+  {
+    // The execution destroyed first took its persistents with it; destroying
+    // the binding after it touches none of them.
+    Host host(kept, module, nullptr, o);
+    ASSERT_TRUE(host.made);
+    host.run();
+    ASSERT_TRUE(host.paused()) << host.result();
+    gltang_execution_destroy(host.execution);
+    gbtw_binding_destroy(host.binding);
+    host.binding = nullptr;
+  }
+  gbtw_module_release(module);
+}
+
 TEST(BridgeTokens, AModuleReachesIntoItsOwnValuesOnly) {
   // Two modules on one execution: each reads the slots and bytes of its own
   // types, and the slots and bytes of the other's values are refused, as are
