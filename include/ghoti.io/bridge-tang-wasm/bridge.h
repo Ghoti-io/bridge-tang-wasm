@@ -45,9 +45,11 @@
  * the current call, and the `tang.v1` imports refuse (trap) a token of another
  * call, a token of another binding, a forged token and a released one. The
  * null reference is the token 0. A token dies with its call; to keep a value
- * longer, promote it (`tang.v1` `promote`) to a persistent token, which names
- * a persistent handle of the execution and lives until the module releases
- * it, the binding is destroyed, or the execution ends, whichever is first.
+ * longer, promote it (`tang.v1` `promote`) to a persistent token, which keeps
+ * the value alive (a handle-table entry the module's context holds, or for a
+ * shared binding a persistent handle of the execution) until the module
+ * releases it, the binding is destroyed, or the execution ends, whichever is
+ * first.
  *
  * **Re-entry.** An operation or a native marked resumable may call Tang guest
  * code with the `tang.v1` `call` import. The Wasm invocation is suspended (its
@@ -69,10 +71,30 @@
  * must be decoded with `allow_tang_v1_imports` set in its policy to import
  * `tang.v1` at all.
  *
- * **Trust.** The binding runs the module on the Tang execution's own context
- * and heap, which is the trusted, same-context arrangement. A module that is
- * not trusted with the context's budgets belongs in a context of its own;
- * the bridge does not provide that arrangement yet.
+ * **Trust.** By default a binding runs the module on a runtime-core context
+ * of its own: its store's context, made in the Tang context's group, with the
+ * budgets of the store's policy (the untrusted preset unless the host gives
+ * one). An operation runs the module there, nested in the Tang callback on the
+ * same thread, so the module's work is charged to its own fuel, memory and
+ * depth and never to Tang's, and running out fails the operation (Tang sees
+ * `Host function failed`) without stopping the Tang run. The Tang run still
+ * governs it: the module's context follows the Tang context (runtime-core
+ * `grcore_context_follow`), so a terminate or a time request posted to the
+ * Tang context stops the module at its next poll. A value the module
+ * keeps is pinned in the group's cross-heap handle table (runtime-core
+ * `b/handles.h`) for the module's context, which is the holder: Tang's heap
+ * keeps it alive and up to date as it moves, and the module's context
+ * releases it. The binding takes the module's context for each operation and
+ * gives it back after, so the Tang run may pause and resume on another
+ * thread. The thread's stack must hold both runs: the module's native-stack
+ * budget is measured from where its run starts, inside Tang's callback.
+ * A pin does not refuse a Tang snapshot, as a shared binding's persistent
+ * handle does: the module's instance is never part of a Tang image, and in
+ * this arrangement neither is what it keeps.
+ *
+ * ::GBTW_BIND_SHARED_CONTEXT is the trusted arrangement instead: the module
+ * runs on the Tang context itself, charged to its budgets, and keeps values as
+ * Tang persistent handles. It costs one nested run less per operation.
  *
  * ## The export conventions
  *
@@ -184,6 +206,15 @@ typedef enum GBTW_Grant {
   GBTW_GRANT_PERSIST = 1u << 4,  ///< Persistent tokens.
   GBTW_GRANT_ALL = 0x1fu
 } GBTW_Grant;
+
+/** @brief How a binding runs its module (bits). */
+typedef enum GBTW_BindFlags {
+  /**
+   * Run the module on the Tang context itself, with its budgets: for a module
+   * trusted with them. Without it the module runs on a context of its own.
+   */
+  GBTW_BIND_SHARED_CONTEXT = 1u << 0
+} GBTW_BindFlags;
 
 /** @brief The most types and natives one module declares. */
 #define GBTW_TYPES_MAX 256u
@@ -299,10 +330,13 @@ GBTW_API GLTANG_Library * gbtw_module_library(const GBTW_Module * module);
  * @brief Instantiates the module for one context.
  *
  * Makes a store (with `store_policy`, or the untrusted preset for NULL),
- * links the granted `tang.v1` families, instantiates the module, binds the
- * instance to `context` (::glwasm_runtime_bind_boundary_context) and
- * registers the binding in a key slot of the context, which is where a
- * trampoline finds it. A context holds at most one binding of a module.
+ * links the granted `tang.v1` families and instantiates the module. Without
+ * ::GBTW_BIND_SHARED_CONTEXT the store's context is made in `context`'s
+ * group and the instance is bound to it, the module's own context (see
+ * Trust above); with it the instance is bound to `context`
+ * (::glwasm_runtime_bind_boundary_context). The binding is registered in a key
+ * slot of `context`, which is where a trampoline finds it. A context holds at
+ * most one binding of a module.
  *
  * Call it with the context parked (not running), on its owner thread, after
  * the Tang execution has been created on it.
@@ -315,16 +349,17 @@ GBTW_API GLTANG_Library * gbtw_module_library(const GBTW_Module * module);
  *   execution; nothing here can check that.
  * @param store_policy The store's policy, or NULL.
  * @param grants The ::GBTW_Grant families to link.
+ * @param flags ::GBTW_BindFlags; 0 for a context of the module's own.
  * @param error Receives why instantiation failed; may be NULL.
  * @param out_binding Receives the binding.
  * @return ::GBTW_OK; ::GBTW_ERR_INVALID for a NULL argument, unknown grant
- *   bits, a running context or a second binding of the module on it;
+ *   or flag bits, a running context or a second binding of the module on it;
  *   ::GBTW_ERR_LINK when the module imports something the grants do not
  *   link, or does not instantiate (`error` says which); ::GBTW_ERR_OOM.
  */
 GBTW_API GBTW_Result gbtw_binding_create(GBTW_Module * module,
     GRCORE_Context * context, GLTANG_Execution * execution,
-    const GLWASM_Policy * store_policy, uint32_t grants,
+    const GLWASM_Policy * store_policy, uint32_t grants, uint32_t flags,
     GLWASM_InstantiateError * error, GBTW_Binding ** out_binding);
 
 /**
@@ -357,9 +392,11 @@ GBTW_API GLWASM_Result gbtw_binding_last_failure(const GBTW_Binding * binding);
  * @brief Destroys the binding: abandons its suspensions, unbinds and destroys
  *   the instance and its store, and takes it out of the context's slot.
  *
- * Releases the persistent handles the module's persistent tokens still name
- * (::gltang_execution_persistent_release), so the values they kept may be
- * collected; one the module released itself is not released twice. Call it
+ * Releases what the module's persistent tokens still keep (the handle-table
+ * entries its context holds, or a shared binding's persistent handles, with
+ * ::gltang_execution_persistent_release), so the values may be collected; one
+ * the module released itself is not released twice. A binding on its own
+ * context destroys that context with the store. Call it
  * with the context parked (not running; a paused run is parked), on its owner
  * thread, before the context is destroyed. It may come before or after
  * ::gltang_execution_destroy, whose persistents are already gone. NULL is a

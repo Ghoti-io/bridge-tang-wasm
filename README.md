@@ -30,12 +30,23 @@ that depends on both engines, rather than in either engine.
 - **One instance per context.** `gbtw_binding_create` instantiates the module
   for one runtime-core context. A trampoline finds the instance of the running
   context on each call, so two contexts never share Wasm state.
+- **A context of its own.** By default the module runs on a runtime-core
+  context of its own in the Tang context's group, nested on the Tang thread
+  inside the operation that called it. It spends its own budgets (fuel,
+  memory, depth, from the store policy), and running out fails only that
+  operation, as a failed host call, while the Tang run goes on. It follows the Tang context,
+  so a terminate or a time request posted to the Tang run stops the module at
+  its next poll. A module trusted with the Tang context's budgets can be
+  bound with `GBTW_BIND_SHARED_CONTEXT` instead and run on that context
+  directly.
 - **Checked tokens.** A Tang value reaches Wasm code as an `externref` token
   that names a handle of the current call. The imports refuse a token of an
   earlier call, of another binding, a forged one and a released one, and a
   module reads the slots and bytes of its own types only. A value kept past
   its call is promoted to a persistent token, released explicitly or when
-  the binding is destroyed.
+  the binding is destroyed. On the module's own context it is a pin in the
+  group's cross-heap handle table, held by that context; on the shared
+  context, a Tang persistent.
 - **Granted imports.** The `tang.v1` imports come in five families (read,
   create, define, call, persist). A binding links only the families it is
   granted; a module that imports another does not instantiate.
@@ -53,13 +64,6 @@ export follows and every import.
 
 ## What it does not do yet
 
-- **An untrusted module in a context of its own.** The binding runs the
-  module on the Tang execution's own context and heap, which suits a module
-  trusted with the context's budgets. lang-tang can now keep a Tang value
-  alive for another context (runtime-core's cross-heap handle table), but
-  lang-wasm calls a module only on the context that is already running, so
-  nothing yet runs the module's code on a context of its own from inside a
-  Tang operation.
 - **Finalizers.** A Wasm type has no finalizer.
 - **Snapshots across a suspension.** A snapshot taken while a Wasm invocation
   is suspended restores with that operation failing, since the suspended
@@ -84,7 +88,7 @@ gltang_execution_attach_types(execution, gbtw_module_types(module));
 /* add gbtw_module_library(module) to the execution's libraries */
 
 GBTW_Binding *binding = NULL;
-gbtw_binding_create(module, context, execution, NULL, GBTW_GRANT_ALL, NULL, &binding);
+gbtw_binding_create(module, context, execution, NULL, GBTW_GRANT_ALL, 0, NULL, &binding);
 /* run the execution; then */
 gbtw_binding_destroy(binding);
 gbtw_module_release(module);

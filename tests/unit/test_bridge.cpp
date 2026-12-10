@@ -46,6 +46,7 @@
 #include <ghoti.io/runtime-core/b/run.h>
 #include <ghoti.io/runtime-heap/heap.h>
 
+#include <chrono>
 #include <cstring>
 #include <string>
 #include <thread>
@@ -92,6 +93,8 @@ const char kModule[] = R"WAT(
  (global $stash (mut externref) (ref.null extern))
  (global $after_map (mut i32) (i32.const 0))
  (export "after_map" (global $after_map))
+ (global $spun (mut i64) (i64.const 0))
+ (export "spun" (global $spun))
 
  (func $mem_eq (param $a i32) (param $b i32) (param $n i32) (result i32)
   (block $no
@@ -253,6 +256,12 @@ const char kModule[] = R"WAT(
   (i32.const 0) (call $slot_get (call $aget (local.get $args) (i32.const 0)) (i32.const 0)))
  (func (export "bank_units") (param $args externref) (param $bound externref) (result i32 externref)
   (i32.const 0) (call $int_new (call $units (call $aget (local.get $args) (i32.const 0)))))
+ ;; Never returns: it counts until a poll stops it.
+ (func (export "bank_spin") (param $args externref) (param $bound externref) (result i32 externref)
+  (loop $again
+   (global.set $spun (i64.add (global.get $spun) (i64.const 1)))
+   (br $again))
+  (i32.const 0) (ref.null extern))
  (func (export "bank_drop") (param $args externref) (param $bound externref) (result i32 externref)
   (call $release (global.get $stash))
   (i32.const 0) (ref.null extern))
@@ -278,7 +287,7 @@ constexpr uint32_t kAccount = 0, kMethod = 1, kMoney = 2;
 
 struct Manifest {
   GBTW_TypeSpec types[3];
-  GBTW_NativeSpec natives[12];
+  GBTW_NativeSpec natives[13];
   GBTW_ModuleSpec spec;
   explicit Manifest(const char * suffix = "") : suffixed{std::string("account") + suffix, std::string("account_method") + suffix, std::string("money") + suffix, std::string("bank") + suffix} {
     std::memset(types, 0, sizeof(types));
@@ -303,10 +312,11 @@ struct Manifest {
     types[kMoney].exports[GLTANG_TYPE_OP_EQUAL] = "money_equal";
     types[kMoney].exports[GLTANG_TYPE_OP_TO_STRING] = "money_text";
     types[kMoney].exports[GLTANG_TYPE_OP_TRUTHY] = "money_truthy";
-    const char * names[12][2] = {{"account", "bank_account"}, {"money", "bank_money"}, {"tick", "bank_tick"},
+    const char * names[13][2] = {{"account", "bank_account"}, {"money", "bank_money"}, {"tick", "bank_tick"},
         {"stash", "bank_stash"}, {"stashed", "bank_stashed"}, {"keep", "bank_keep"}, {"kept", "bank_kept"},
-        {"drop", "bank_drop"}, {"peek", "bank_peek"}, {"units", "bank_units"}, {"guard", "bank_guard"}, {"guard_plain", "bank_guard"}};
-    for (size_t i = 0; i < 12; ++i) {
+        {"drop", "bank_drop"}, {"peek", "bank_peek"}, {"units", "bank_units"}, {"guard", "bank_guard"}, {"guard_plain", "bank_guard"},
+        {"spin", "bank_spin"}};
+    for (size_t i = 0; i < 13; ++i) {
       natives[i].size = sizeof(natives[i]);
       natives[i].name = names[i][0];
       natives[i].export_name = names[i][1];
@@ -317,7 +327,7 @@ struct Manifest {
     spec.types = types;
     spec.type_count = 3;
     spec.natives = natives;
-    spec.native_count = 12;
+    spec.native_count = 13;
   }
   Manifest(const Manifest &) = delete;
   Manifest & operator=(const Manifest &) = delete;
@@ -542,6 +552,8 @@ struct Options {
   bool template_mode = true;
   bool torture = false;
   uint32_t grants = GBTW_GRANT_ALL;
+  uint32_t flags = 0;  // the module on a context of its own
+  const GLWASM_Policy * store_policy = nullptr;
   bool bind = true;
 };
 
@@ -625,7 +637,7 @@ class Host {
     if (module) {
       EXPECT_EQ(gltang_library_add_library(root, gbtw_module_library(module)), GLTANG_OK);
       EXPECT_EQ(gltang_execution_attach_types(execution, gbtw_module_types(module)), GLTANG_OK);
-      bound = o.bind ? gbtw_binding_create(module, context, execution, nullptr, o.grants, &link, &binding) : GBTW_OK;
+      bound = o.bind ? gbtw_binding_create(module, context, execution, o.store_policy, o.grants, o.flags, &link, &binding) : GBTW_OK;
     } else if (native) {
       EXPECT_EQ(gltang_library_add_library(root, native->library), GLTANG_OK);
       EXPECT_EQ(gltang_execution_attach_types(execution, native->registry), GLTANG_OK);
@@ -874,7 +886,7 @@ TEST(BridgeBinding, TwoContextsHaveTwoInstancesThatShareNoState) {
   EXPECT_EQ(b.output(), "1");
   // A second binding of the module on one context is refused.
   GBTW_Binding * again = nullptr;
-  EXPECT_EQ(gbtw_binding_create(module, a.context, a.execution, nullptr, GBTW_GRANT_ALL, nullptr, &again), GBTW_ERR_INVALID);
+  EXPECT_EQ(gbtw_binding_create(module, a.context, a.execution, nullptr, GBTW_GRANT_ALL, 0, nullptr, &again), GBTW_ERR_INVALID);
   gbtw_module_release(module);
 }
 
@@ -941,6 +953,7 @@ TEST(BridgeTokens, DestroyingABindingReleasesThePersistentsItsModuleHolds) {
   const char * dropped = "use bank; use h; bank.keep([1, \"two\"]); bank.drop(); h.pause(); k = 0; while (k < 20) { k += 1; }";
   Options o;
   o.template_mode = false;
+  o.flags = GBTW_BIND_SHARED_CONTEXT;  // a kept value is a Tang persistent here
   {
     Host host(kept, module, nullptr, o);
     ASSERT_TRUE(host.made);
@@ -980,6 +993,177 @@ TEST(BridgeTokens, DestroyingABindingReleasesThePersistentsItsModuleHolds) {
   gbtw_module_release(module);
 }
 
+/// The module's own context, taken for a moment (the binding gives it back between operations).
+struct OwnContext {
+  GRCORE_Context * context;
+  explicit OwnContext(GBTW_Binding * binding) : context(glwasm_runtime_context(gbtw_binding_instance(binding))) {
+    EXPECT_EQ(grcore_context_acquire(context), GRCORE_OK);
+  }
+  ~OwnContext() { EXPECT_EQ(grcore_context_release(context), GRCORE_OK); }
+};
+
+uint64_t spun(GBTW_Binding * binding) {
+  GLWASM_Runtime * instance = gbtw_binding_instance(binding);
+  GLWASM_Extern global{};
+  uint64_t value = 0;
+  EXPECT_EQ(glwasm_runtime_export(instance, "spun", 4, &global), GLWASM_OK);
+  EXPECT_EQ(glwasm_store_global_get(glwasm_runtime_store(instance), global, &value), GLWASM_OK);
+  return value;
+}
+
+TEST(BridgeContext, TheModuleRunsOnAContextOfItsOwnInTangsGroup) {
+  GBTW_Module * module = wasm_bank();
+  ASSERT_NE(module, nullptr);
+  for (uint32_t flags : {0u, static_cast<uint32_t>(GBTW_BIND_SHARED_CONTEXT)}) {
+    Options o;
+    o.flags = flags;
+    Host host(kAccountPage, module, nullptr, o);
+    ASSERT_TRUE(host.made);
+    ASSERT_EQ(host.bound, GBTW_OK);
+    GRCORE_Context * wasm = glwasm_runtime_context(gbtw_binding_instance(host.binding));
+    if (flags) {
+      EXPECT_NE(wasm, host.context) << "the store keeps a context, unused by a shared binding";
+      EXPECT_NE(grcore_context_group(wasm), host.group);
+    } else {
+      EXPECT_NE(wasm, host.context);
+      EXPECT_EQ(grcore_context_group(wasm), host.group);
+      EXPECT_FALSE(grcore_context_is_owner(wasm)) << "given back between operations";
+    }
+    ASSERT_TRUE(host.run()) << host.result();
+    EXPECT_EQ(host.output(), kAccountRendered);
+  }
+  gbtw_module_release(module);
+}
+
+TEST(BridgeContext, AKeptValueIsAPinTheModulesContextHolds) {
+  GBTW_Module * module = wasm_bank();
+  ASSERT_NE(module, nullptr);
+  Options o;
+  o.template_mode = false;
+  o.torture = true;
+  Host host("use bank; use h; bank.keep([1, \"two\"]); h.pause(); k = 0; while (k < 20) { y = [k]; k += 1; }"
+            " r = bank.kept()[1]; bank.drop(); h.pause(); k = 0; while (k < 20) { k += 1; } r;",
+      module, nullptr, o);
+  ASSERT_TRUE(host.made);
+  ASSERT_EQ(host.bound, GBTW_OK);
+  GRCORE_HandleTable * table = grcore_group_handles(host.group);
+  host.run();
+  ASSERT_TRUE(host.paused()) << host.result();
+  EXPECT_EQ(grcore_handles_owned_count(table, host.context), 1u) << "Tang's heap roots the kept value";
+  {
+    OwnContext own(host.binding);
+    EXPECT_EQ(grcore_handles_held_count(table, own.context), 1u);
+  }
+  // The value is read and released on another thread, so the module's
+  // context is taken there too.
+  EXPECT_FALSE(host.resume_elsewhere());
+  ASSERT_TRUE(host.paused()) << host.result();
+  EXPECT_EQ(grcore_handles_owned_count(table, host.context), 0u) << "released by the module";
+  {
+    OwnContext own(host.binding);
+    EXPECT_EQ(grcore_handles_held_count(table, own.context), 0u);
+  }
+  host.ran = grcore_resume(host.context, &host.outcome);
+  ASSERT_EQ(host.ran, GRCORE_OK);
+  ASSERT_EQ(host.outcome, GRCORE_OUTCOME_FINISHED);
+  EXPECT_EQ(host.result(), "two");
+  gbtw_module_release(module);
+}
+
+TEST(BridgeContext, DestroyingTheBindingReleasesItsPins) {
+  GBTW_Module * module = wasm_bank();
+  ASSERT_NE(module, nullptr);
+  Options o;
+  o.template_mode = false;
+  Host host("use bank; use h; bank.keep([1, \"two\"]); h.pause(); k = 0; while (k < 20) { k += 1; }", module, nullptr, o);
+  ASSERT_TRUE(host.made);
+  GRCORE_HandleTable * table = grcore_group_handles(host.group);
+  host.run();
+  ASSERT_TRUE(host.paused()) << host.result();
+  EXPECT_EQ(grcore_handles_owned_count(table, host.context), 1u);
+  gbtw_binding_destroy(host.binding);
+  host.binding = nullptr;
+  EXPECT_EQ(grcore_handles_owned_count(table, host.context), 0u);
+  EXPECT_EQ(grcore_handles_count(table), 0u);
+  gbtw_module_release(module);
+}
+
+TEST(BridgeContext, TheModuleSpendsItsOwnBudgetsAndRunningOutFailsOnlyTheOperation) {
+  GBTW_Module * module = wasm_bank();
+  ASSERT_NE(module, nullptr);
+  GLWASM_Policy policy{};
+  ASSERT_EQ(glwasm_policy_preset(GLWASM_POLICY_UNTRUSTED, &policy), GLWASM_OK);
+  policy.default_fuel = 200000;
+  Options o;
+  o.template_mode = false;
+  o.store_policy = &policy;
+  Host host("use bank; r = bank.spin(); [r, \"after\"];", module, nullptr, o);
+  ASSERT_TRUE(host.made);
+  ASSERT_EQ(host.bound, GBTW_OK);
+  ASSERT_TRUE(host.run()) << "the Tang run goes on: " << host.result();
+  EXPECT_NE(host.result().find("after"), std::string::npos) << host.result();
+  EXPECT_NE(host.result().find("rror"), std::string::npos) << host.result();
+  EXPECT_EQ(gbtw_binding_last_failure(host.binding), GLWASM_ERR_LIMIT);
+  EXPECT_GT(spun(host.binding), 0u);
+  gbtw_module_release(module);
+}
+
+// The module has fuel for far more than these tests wait for (at about five
+// units a turn of its loop, some 800 million turns): only the Tang run's
+// terminate, received by the module's context, stops it early.
+GLWASM_Policy plenty_of_fuel() {
+  GLWASM_Policy policy{};
+  EXPECT_EQ(glwasm_policy_preset(GLWASM_POLICY_UNTRUSTED, &policy), GLWASM_OK);
+  policy.default_fuel = UINT64_C(4000000000);
+  return policy;
+}
+
+TEST(BridgeContext, ATerminatePostedWhileTheModuleRunsStopsItAtItsNextPoll) {
+  GBTW_Module * module = wasm_bank();
+  ASSERT_NE(module, nullptr);
+  GLWASM_Policy policy = plenty_of_fuel();
+  Options o;
+  o.template_mode = false;
+  o.store_policy = &policy;
+  Host host("use bank; bank.spin();", module, nullptr, o);
+  ASSERT_TRUE(host.made);
+  ASSERT_EQ(host.bound, GBTW_OK);
+  GRCORE_Port * port = nullptr;
+  ASSERT_EQ(grcore_context_port(host.context, &port), GRCORE_OK);
+  // Posted to the Tang context from another thread once the module is
+  // spinning, as a host's watchdog would.
+  std::thread watchdog([port] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_EQ(grcore_port_post(port, GRCORE_REQUEST_TERMINATE), GRCORE_OK);
+  });
+  EXPECT_FALSE(host.run());
+  watchdog.join();
+  grcore_port_release(port);
+  EXPECT_EQ(host.ran, GRCORE_ERR_LIMIT) << host.result();
+  const uint64_t n = spun(host.binding);
+  EXPECT_GT(n, 0u) << "the module ran before it was stopped";
+  EXPECT_LT(n, UINT64_C(400000000)) << "stopped at a poll, not by its own fuel";
+  gbtw_module_release(module);
+}
+
+TEST(BridgeContext, ATerminatePostedBeforeTheCallStopsTheModuleAtItsFirstPoll) {
+  GBTW_Module * module = wasm_bank();
+  ASSERT_NE(module, nullptr);
+  GLWASM_Policy policy = plenty_of_fuel();
+  Options o;
+  o.template_mode = false;
+  o.store_policy = &policy;
+  // h.stop() posts the terminate inside the Tang run, before the module's run
+  // starts: the module's context takes it as that run begins.
+  Host host("use bank; use h; function go() { use h; use bank; h.stop(); return bank.spin(); } go();", module, nullptr, o);
+  ASSERT_TRUE(host.made);
+  ASSERT_EQ(host.bound, GBTW_OK);
+  EXPECT_FALSE(host.run());
+  EXPECT_EQ(host.ran, GRCORE_ERR_LIMIT) << host.result();
+  EXPECT_LT(spun(host.binding), 2u) << "stopped at its first poll";
+  gbtw_module_release(module);
+}
+
 TEST(BridgeTokens, AModuleReachesIntoItsOwnValuesOnly) {
   // Two modules on one execution: each reads the slots and bytes of its own
   // types, and the slots and bytes of the other's values are refused, as are
@@ -1004,7 +1188,7 @@ TEST(BridgeTokens, AModuleReachesIntoItsOwnValuesOnly) {
   ASSERT_EQ(gltang_execution_set_libraries(host.execution, root), GLTANG_OK);
   gltang_library_release(root);
   GBTW_Binding * second = nullptr;
-  ASSERT_EQ(gbtw_binding_create(two, host.context, host.execution, nullptr, GBTW_GRANT_ALL, nullptr, &second), GBTW_OK);
+  ASSERT_EQ(gbtw_binding_create(two, host.context, host.execution, nullptr, GBTW_GRANT_ALL, 0, nullptr, &second), GBTW_OK);
   ASSERT_TRUE(host.run()) << host.result();
   const std::string r = host.result();
   EXPECT_EQ(r.substr(0, r.find(", 1, 2, ") + 8), "[Ada, Bo, 1, 2, ") << r;

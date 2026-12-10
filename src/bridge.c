@@ -29,8 +29,16 @@
  *   the descriptor names. It finds the running context's binding of its
  *   module in the context's key slot, opens an *activation* (the token table
  *   of this call), turns its handles into tokens and calls the export with
- *   ::glwasm_runtime_invoke_suspendable, whose polls are runtime polls, as
- *   the polls of every Tang callback are.
+ *   ::glwasm_runtime_invoke_suspendable.
+ * - Where the export runs. By default the module has a context of its own
+ *   in the Tang context's group: the trampoline runs it there, nested on the
+ *   Tang thread inside the Tang callback, so the module spends its own
+ *   budgets and running out fails only the operation. That context follows
+ *   the Tang context (runtime-core grcore_context_follow), so stopping the
+ *   Tang run stops the module at its next poll, and a value the module keeps
+ *   is a pin in the group's handle table, held by the module's context. With
+ *   ::GBTW_BIND_SHARED_CONTEXT the export runs on the Tang context itself,
+ *   its polls are that context's, and a kept value is a Tang persistent.
  * - The `tang.v1` imports read and make values through the activation's call
  *   object, refusing any token the activation did not issue.
  * - `tang.call` records the request and suspends the invocation. The
@@ -48,7 +56,11 @@
 #include <ghoti.io/cutil/allocator.h>
 #include <ghoti.io/cutil/atomic.h>
 #include <ghoti.io/lang-tang/handle.h>
+#include <ghoti.io/runtime-core/a/engine.h>
+#include <ghoti.io/runtime-core/b/handles.h>
 #include <ghoti.io/runtime-core/b/key.h>
+#include <ghoti.io/runtime-core/b/request.h>
+#include <ghoti.io/runtime-core/b/run.h>
 
 #include <stdint.h>
 #include <string.h>
@@ -126,7 +138,8 @@ typedef struct Pending {
 } Pending;
 
 typedef struct Persist {
-  GLTANG_Persistent persistent;
+  GLTANG_Persistent persistent;  /* on Tang's context (a shared binding) */
+  GRCORE_HandleToken pin;        /* held by the module's context (its own) */
   uint32_t generation;  /* 0 for a released entry */
 } Persist;
 
@@ -141,6 +154,15 @@ struct GBTW_Binding {
   bool context_gone;          /* the context's teardown has run */
   GRCORE_EngineId tang_engine;
   GLTANG_Execution * execution; /* the context's one execution: every persistent the module made is its */
+  /* A binding on a context of its own: the module runs on `wasm_context`, a
+   * context of Tang's group made for its store, which holds its kept values
+   * through the group's handle table. */
+  bool own;
+  GRCORE_Context * wasm_context;
+  GRCORE_EngineId bridge_engine;  /* the caller of the module's boundary on it */
+  GRCORE_HandleTable * table;
+  GRCORE_HandleHolder holder;
+  uint32_t own_depth;             /* runs of wasm_context open on this thread */
   GLWASM_Store * store;
   GLWASM_Runtime * instance;
   GLWASM_Extern memory;
@@ -181,6 +203,13 @@ static void directory_destroy(GRCORE_Context * context, void * value) {
 static const GRCORE_Key directory_key = GRCORE_KEY_INIT(
     "bridge-tang-wasm bindings", GRCORE_CARDINALITY_ONE, GRCORE_PHASE_NONE,
     directory_destroy, NULL, NULL, NULL, NULL);
+
+/* The module's own context. The bridge is the engine that calls into the
+ * module there: it runs no guest code of its own, so it has no frames to
+ * describe. */
+static const GRCORE_EngineDescriptor bridge_engine = GRCORE_ENGINE_DESCRIPTOR_INIT(
+    "bridge-tang-wasm", NULL, NULL, NULL, {NULL, NULL, NULL}, {0, 0, 0}, NULL,
+    NULL, NULL, NULL);
 
 static GBTW_Binding * binding_of(GLTANG_NativeCall * call,
     const GBTW_Module * module) {
@@ -251,7 +280,11 @@ static bool token_resolve(GBTW_Binding * b, uint64_t token, GLTANG_Handle * out)
   }
   if (token & TOKEN_PERSISTENT) {
     Persist * p = persist_of(b, token);
-    return p && gltang_persistent_get(a->call, p->persistent, out) == GLTANG_OK;
+    if (!p) {
+      return false;
+    }
+    return b->own ? gltang_call_resolve(a->call, p->pin, out) == GLTANG_OK
+                  : gltang_persistent_get(a->call, p->persistent, out) == GLTANG_OK;
   }
   uint32_t low = (uint32_t)token;
   uint32_t generation = (uint32_t)(token >> 32);
@@ -424,9 +457,9 @@ static GLTANG_OpStatus settle(GBTW_Binding * b, GLTANG_NativeCall * call,
   return fail(call, GLTANG_ERROR_HOST_FAILED);
 }
 
-/* An invocation or a resume of the binding's instance, on the call's context.
- * lang-wasm makes every poll of it a runtime poll, as the polls of Tang's own
- * callbacks are, so no pause is taken while the Wasm code runs. */
+/* An invocation or a resume of the binding's instance. lang-wasm makes every
+ * poll of it a runtime poll, as the polls of Tang's own callbacks are, so no
+ * pause is taken while the Wasm code runs. */
 typedef struct Invocation {
   GBTW_Binding * b;
   const char * export_name;          /* NULL to resume */
@@ -435,17 +468,61 @@ typedef struct Invocation {
   GLWASM_Suspension * resume;
   uint64_t results[2];
   GLWASM_Suspension * suspension;
+  GLWASM_Result result;              /* of a run on the module's own context */
 } Invocation;
 
-static GLWASM_Result invoke(GRCORE_Context * context, Invocation * v) {
+static GLWASM_Result invoke_on(GRCORE_Context * context, GRCORE_EngineId caller,
+    Invocation * v) {
   uint32_t count = 2;
   if (v->export_name) {
-    return glwasm_runtime_invoke_suspendable(v->b->instance, context,
-        v->b->tang_engine, (uintptr_t)v->b, v->export_name, v->arguments,
-        v->argument_count, v->results, &count, &v->suspension);
+    return glwasm_runtime_invoke_suspendable(v->b->instance, context, caller,
+        (uintptr_t)v->b, v->export_name, v->arguments, v->argument_count,
+        v->results, &count, &v->suspension);
   }
-  return glwasm_suspension_resume(v->resume, context, v->b->tang_engine,
-      (uintptr_t)v->b, v->results, &count, &v->suspension);
+  return glwasm_suspension_resume(v->resume, context, caller, (uintptr_t)v->b,
+      v->results, &count, &v->suspension);
+}
+
+/* The bridge's entry on the module's own context: one boundary call into the
+ * module. A suspension leaves the context's stack as it found it, so the run
+ * finishes and the context is free for the next operation. An unwind (its own
+ * budget, or a stop request it received from Tang's context) ends the run as
+ * one. */
+static GRCORE_Step own_entry(GRCORE_Context * context, void * state) {
+  Invocation * v = (Invocation *)state;
+  v->result = invoke_on(context, v->b->bridge_engine, v);
+  return v->result == GLWASM_ERR_LIMIT ? GRCORE_STEP_UNWOUND : GRCORE_STEP_FINISHED;
+}
+
+/* Calls into the module: on Tang's context for a shared binding; on the
+ * module's own for the other kind, in a run of it nested in this callback,
+ * taken and given back around the run so that Tang's run may move to
+ * another thread between operations. A call made while that run is open (an
+ * import that reaches an operation of this module again) is a boundary call
+ * inside it. */
+static GLWASM_Result invoke(GLTANG_NativeCall * call, Invocation * v) {
+  GBTW_Binding * b = v->b;
+  if (!b->own) {
+    return invoke_on(gltang_call_context(call), b->tang_engine, v);
+  }
+  if (b->own_depth) {
+    return invoke_on(b->wasm_context, b->bridge_engine, v);
+  }
+  if (grcore_context_acquire(b->wasm_context) != GRCORE_OK) {
+    return GLWASM_ERR_INVALID;
+  }
+  ++b->own_depth;
+  GRCORE_Outcome outcome = GRCORE_OUTCOME_FINISHED;
+  GRCORE_Result ran = grcore_run(b->wasm_context, own_entry, v, &outcome);
+  --b->own_depth;
+  (void)grcore_context_release(b->wasm_context);
+  if (ran == GRCORE_OK && outcome == GRCORE_OUTCOME_FINISHED) {
+    return v->result;
+  }
+  if (ran == GRCORE_ERR_LIMIT || ran == GRCORE_ERR_GUEST) {
+    return GLWASM_ERR_LIMIT;
+  }
+  return GLWASM_ERR_INVALID;
 }
 
 /* One call of an operation or a native: `refs` become tokens, `ints` follow
@@ -475,8 +552,8 @@ static GLTANG_OpStatus enter(GLTANG_NativeCall * call, const Meta * meta,
   for (size_t i = 0; i < nints; ++i) {
     arguments[n++] = ints[i];
   }
-  Invocation v = {b, export_name, arguments, (uint32_t)n, NULL, {0, 0}, NULL};
-  GLWASM_Result r = invoke(gltang_call_context(call), &v);
+  Invocation v = {b, export_name, arguments, (uint32_t)n, NULL, {0, 0}, NULL, GLWASM_OK};
+  GLWASM_Result r = invoke(call, &v);
   GLTANG_OpStatus status = settle(b, call, &a, entry, r, v.results, v.suspension, out_truthy);
   activation_end(b, &a);
   return status;
@@ -522,8 +599,8 @@ static GLTANG_OpStatus resume_entry(GLTANG_NativeCall * call, void * user,
     return fail(call, GLTANG_ERROR_HOST_FAILED);
   }
   b->resume_token = token;
-  Invocation v = {b, NULL, NULL, 0, suspension, {0, 0}, NULL};
-  GLWASM_Result r = invoke(gltang_call_context(call), &v);
+  Invocation v = {b, NULL, NULL, 0, suspension, {0, 0}, NULL, GLWASM_OK};
+  GLWASM_Result r = invoke(call, &v);
   bool truthy = true;
   GLTANG_OpStatus status = settle(b, call, &a, entry, r, v.results, v.suspension, &truthy);
   activation_end(b, &a);
@@ -1224,8 +1301,10 @@ static GLWASM_Result i_promote(const GLWASM_HostCall * hc, uint64_t * out) {
     }
     b->persist[slot].generation = 0;
   }
-  GLTANG_Persistent p;
-  GLTANG_Result r = gltang_handle_promote(call, h, &p);
+  GLTANG_Persistent p = {0};
+  GRCORE_HandleToken pin = GRCORE_HANDLE_TOKEN_INIT;
+  GLTANG_Result r = b->own ? gltang_call_pin(call, h, b->holder, &pin)
+                           : gltang_handle_promote(call, h, &p);
   if (r != GLTANG_OK) {
     return from_tang(r);
   }
@@ -1234,6 +1313,7 @@ static GLWASM_Result i_promote(const GLWASM_HostCall * hc, uint64_t * out) {
   }
   uint32_t generation = b->next_generation++;
   b->persist[slot].persistent = p;
+  b->persist[slot].pin = pin;
   b->persist[slot].generation = generation;
   out[0] = TOKEN_PERSISTENT | token_make(generation, (uint32_t)slot);
   return GLWASM_OK;
@@ -1246,9 +1326,12 @@ static GLWASM_Result i_release(const GLWASM_HostCall * hc, uint64_t * out) {
   if (!p) {
     return GLWASM_ERR_INVALID;
   }
-  GLTANG_Result r = gltang_persistent_release(call, p->persistent);
   p->generation = 0;
-  return from_tang(r);
+  if (b->own) {
+    GRCORE_HandleStatus st = grcore_handles_release(b->table, p->pin, b->wasm_context);
+    return st == GRCORE_HANDLE_LIVE || st == GRCORE_HANDLE_TOMBSTONE ? GLWASM_OK : GLWASM_ERR_INVALID;
+  }
+  return from_tang(gltang_persistent_release(call, p->persistent));
 }
 
 typedef struct ImportDef {
@@ -1631,14 +1714,17 @@ GLTANG_Library * gbtw_module_library(const GBTW_Module * module) {
 /* Bindings                                                                  */
 /* ------------------------------------------------------------------------- */
 
-/* Releases every persistent the module still holds. Once the context is gone
- * the execution went with it (and its persistents with that), so the pointer
- * is not touched; an execution destroyed earlier refuses each release, which
- * is the same answer. */
+/* Releases every persistent the module still holds. A shared binding's are
+ * Tang persistents: once the context is gone the execution went with it (and
+ * its persistents with that), so the pointer is not touched; an execution
+ * destroyed earlier refuses each release, which is the same answer. A binding
+ * on its own context holds table entries as that context, and destroying the
+ * context (with the store, after this) releases every one: the table, not a
+ * second list here, is what cannot leak them. */
 static void persist_release_all(GBTW_Binding * b) {
   for (size_t i = 0; i < b->persist_count; ++i) {
     if (b->persist[i].generation != 0) {
-      if (!b->context_gone) {
+      if (!b->own && !b->context_gone) {
         (void)gltang_execution_persistent_release(b->execution, b->persist[i].persistent);
       }
       b->persist[i].generation = 0;
@@ -1647,9 +1733,14 @@ static void persist_release_all(GBTW_Binding * b) {
 }
 
 static void binding_free(GBTW_Binding * b) {
+  /* The module's own context is taken back first: its suspensions, entries
+   * and instance are all of it. */
+  if (b->own && b->wasm_context && !grcore_context_is_owner(b->wasm_context)) {
+    (void)grcore_context_acquire(b->wasm_context);
+  }
   pending_abandon_from(b, 0);
   persist_release_all(b);
-  if (b->bound && !b->context_gone) {
+  if (b->bound && (b->own || !b->context_gone)) {
     (void)glwasm_runtime_unbind_boundary_context(b->instance);
   }
   if (b->store) {
@@ -1663,11 +1754,13 @@ static void binding_free(GBTW_Binding * b) {
 
 GBTW_Result gbtw_binding_create(GBTW_Module * module, GRCORE_Context * context,
     GLTANG_Execution * execution, const GLWASM_Policy * store_policy,
-    uint32_t grants, GLWASM_InstantiateError * error, GBTW_Binding ** out_binding) {
+    uint32_t grants, uint32_t flags, GLWASM_InstantiateError * error,
+    GBTW_Binding ** out_binding) {
   if (error) {
     memset(error, 0, sizeof(*error));
   }
   if (!module || !context || !execution || !out_binding || (grants & ~(uint32_t)GBTW_GRANT_ALL) ||
+      (flags & ~(uint32_t)GBTW_BIND_SHARED_CONTEXT) ||
       grcore_context_state(context) == GRCORE_CONTEXT_RUNNING) {
     return GBTW_ERR_INVALID;
   }
@@ -1691,6 +1784,7 @@ GBTW_Result gbtw_binding_create(GBTW_Module * module, GRCORE_Context * context,
   b->context = context;
   b->tang_engine = tang_engine;
   b->execution = execution;
+  b->own = !(flags & GBTW_BIND_SHARED_CONTEXT);
   b->grants = grants;
   b->next_generation = 1;
   b->next_suspension_id = 1;
@@ -1714,9 +1808,30 @@ GBTW_Result gbtw_binding_create(GBTW_Module * module, GRCORE_Context * context,
     link->result_count = imports[i].nresults;
   }
   GBTW_Result result = GBTW_OK;
-  if (glwasm_store_create(store_policy, &b->store) != GLWASM_OK) {
-    result = GBTW_ERR_OOM;
-  } else {
+  GLWASM_Result made = b->own
+      ? glwasm_store_create_in_group(store_policy, grcore_context_group(context), &b->store)
+      : glwasm_store_create(store_policy, &b->store);
+  if (made != GLWASM_OK) {
+    result = made == GLWASM_ERR_OOM ? GBTW_ERR_OOM : GBTW_ERR_INVALID;
+  } else if (b->own) {
+    /* The module's context: the bridge calls in as an engine of it, it
+     * receives the stop requests posted to Tang's context (so stopping the
+     * Tang run stops the module at its next poll), and it holds the module's
+     * kept values. */
+    b->wasm_context = glwasm_store_context(b->store);
+    b->table = grcore_group_handles(grcore_context_group(context));
+    GRCORE_Result r = grcore_engine_register(b->wasm_context, &bridge_engine, &b->bridge_engine);
+    if (r == GRCORE_OK) {
+      r = grcore_context_follow(b->wasm_context, context);
+    }
+    if (r == GRCORE_OK) {
+      r = grcore_handles_enroll(b->table, b->wasm_context, &b->holder);
+    }
+    if (r != GRCORE_OK) {
+      result = r == GRCORE_ERR_OOM ? GBTW_ERR_OOM : GBTW_ERR_INVALID;
+    }
+  }
+  if (result == GBTW_OK) {
     GLWASM_InstantiateError local;
     GLWASM_Result r = glwasm_store_instantiate(b->store, module->wasm, links,
         nlinks, 1, error ? error : &local, &b->instance);
@@ -1732,7 +1847,8 @@ GBTW_Result gbtw_binding_create(GBTW_Module * module, GRCORE_Context * context,
       b->has_memory = true;
     }
     GRCORE_EngineId wasm_engine = 0;
-    if (glwasm_runtime_bind_boundary_context(b->instance, context, &wasm_engine) != GLWASM_OK) {
+    if (glwasm_runtime_bind_boundary_context(b->instance, b->own ? b->wasm_context : context,
+            &wasm_engine) != GLWASM_OK) {
       result = GBTW_ERR_INVALID;
     } else {
       b->bound = true;
@@ -1769,6 +1885,11 @@ GBTW_Result gbtw_binding_create(GBTW_Module * module, GRCORE_Context * context,
   }
   d->items[d->count++] = b;
   b->directory = d;
+  if (b->own) {
+    /* Given back until an operation needs it, on whichever thread then runs
+     * Tang's context. */
+    (void)grcore_context_release(b->wasm_context);
+  }
   *out_binding = b;
   return GBTW_OK;
 }
