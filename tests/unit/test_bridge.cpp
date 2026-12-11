@@ -504,39 +504,37 @@ bool c_bank_money(GLTANG_NativeCall * call, void * user) {
 
 NativeBank::NativeBank() {
   EXPECT_EQ(gltang_type_registry_create(&registry), GLTANG_OK);
-  GLTANG_TypeDescriptor d;
-  std::memset(&d, 0, sizeof(d));
-  d.size = sizeof(d);
-  d.version = 1;
-  d.thread_safe = true;
-  d.user = this;
-  d.name = "account";
-  d.slot_count = 2;
-  d.byte_count = 8;
-  d.attribute_get = c_account_get;
-  d.to_string = c_account_text;
-  d.iterator_begin = c_account_iter;
+  // Each starts from the initialiser, which sets both sizes and zeroes the rest.
+  const GLTANG_TypeDescriptor blank = GLTANG_TYPE_DESCRIPTOR_INIT;
+  GLTANG_TypeDescriptor d = blank;
+  d.header.version = 1;
+  d.header.flags = GRCORE_HOST_TYPE_THREAD_SAFE;
+  d.header.user = this;
+  d.header.name = "account";
+  d.header.slot_count = 2;
+  d.header.byte_count = 8;
+  d.table.attribute_get = c_account_get;
+  d.table.to_string = c_account_text;
+  d.table.iterator_begin = c_account_iter;
   EXPECT_EQ(gltang_type_registry_add(registry, &d, &account), GLTANG_OK);
-  std::memset(&d, 0, sizeof(d));
-  d.size = sizeof(d);
-  d.version = 1;
-  d.thread_safe = true;
-  d.user = this;
-  d.name = "account_method";
-  d.slot_count = 2;
-  d.call = c_method_call;
+  d = blank;
+  d.header.version = 1;
+  d.header.flags = GRCORE_HOST_TYPE_THREAD_SAFE;
+  d.header.user = this;
+  d.header.name = "account_method";
+  d.header.slot_count = 2;
+  d.table.call = c_method_call;
   EXPECT_EQ(gltang_type_registry_add(registry, &d, &method), GLTANG_OK);
-  std::memset(&d, 0, sizeof(d));
-  d.size = sizeof(d);
-  d.version = 1;
-  d.thread_safe = true;
-  d.user = this;
-  d.name = "money";
-  d.byte_count = 8;
-  d.add = c_money_add;
-  d.equal = c_money_equal;
-  d.to_string = c_money_text;
-  d.truthy = c_money_truthy;
+  d = blank;
+  d.header.version = 1;
+  d.header.flags = GRCORE_HOST_TYPE_THREAD_SAFE;
+  d.header.user = this;
+  d.header.name = "money";
+  d.header.byte_count = 8;
+  d.table.add = c_money_add;
+  d.table.equal = c_money_equal;
+  d.table.to_string = c_money_text;
+  d.table.truthy = c_money_truthy;
   EXPECT_EQ(gltang_type_registry_add(registry, &d, &money), GLTANG_OK);
   EXPECT_EQ(gltang_library_create("bank", &library), GLTANG_OK);
   EXPECT_EQ(gltang_library_add_native(library, "account", c_bank_account, this), GLTANG_OK);
@@ -1231,6 +1229,7 @@ TEST(BridgeManifest, AModuleIsCheckedAgainstItsManifest) {
       {"truthy's results for an answer", [](Manifest & m) { m.types[kMoney].exports[GLTANG_TYPE_OP_NEGATE] = "money_truthy"; }, kMoney, -1,
           GLTANG_TYPE_OP_NEGATE},
       {"a native of an operation's type", [](Manifest & m) { m.natives[2].export_name = "money_text"; }, -1, 2, -1},
+      {"a flag Tang does not know", [](Manifest & m) { m.types[kMoney].flags = 0x80u; }, kMoney, -1, -1},
   };
   for (const Case & c : cases) {
     SCOPED_TRACE(c.name);
@@ -1253,6 +1252,84 @@ TEST(BridgeManifest, AModuleIsCheckedAgainstItsManifest) {
   GBTW_Module * m = nullptr;
   EXPECT_EQ(gbtw_module_create(wasm, &manifest.spec, nullptr, &m), GBTW_ERR_INVALID);
   glwasm_module_destroy(wasm);
+}
+
+/// The table hash of the module's `money` when its spec carries `flags`, or 0
+/// if the module is refused.
+uint64_t money_hash(uint32_t flags) {
+  GLWASM_Module * wasm = decode();
+  EXPECT_NE(wasm, nullptr);
+  Manifest manifest;
+  manifest.types[kMoney].flags = flags;
+  GBTW_Module * m = nullptr;
+  if (gbtw_module_create(wasm, &manifest.spec, nullptr, &m) != GBTW_OK) {
+    glwasm_module_destroy(wasm);
+    return 0;
+  }
+  const GLTANG_Type * money = gltang_type_registry_find(gbtw_module_types(m), "money", 1);
+  uint64_t hash = money ? gltang_type_table_hash(money) : 0;
+  gbtw_module_release(m);
+  return hash;
+}
+
+TEST(BridgeManifest, AValueFlagReachesTheTypeAndThreadSafetyIsTheBridges) {
+  // The table hash covers the header's flags, so a value type and a reference
+  // type of the same spec hash apart, and a spec that asks for thread safety
+  // itself is the type the bridge would have made anyway.
+  uint64_t reference = money_hash(0);
+  uint64_t value = money_hash(GRCORE_HOST_TYPE_VALUE);
+  ASSERT_NE(reference, 0u);
+  ASSERT_NE(value, 0u);
+  EXPECT_NE(reference, value);
+  EXPECT_EQ(money_hash(GRCORE_HOST_TYPE_THREAD_SAFE), reference);
+  EXPECT_EQ(money_hash(GRCORE_HOST_TYPE_VALUE | GRCORE_HOST_TYPE_THREAD_SAFE), value);
+}
+
+// ---------------------------------------------------------------------------
+// Snapshots: a module's raw bytes
+// ---------------------------------------------------------------------------
+
+TEST(BridgeSnapshot, ARestoredRunReadsEachInstancesBytesAsTheyWereAtThePause) {
+  // money and account keep their amount and balance in raw bytes, which the
+  // bridge writes into the snapshot verbatim and reads back at their length.
+  // The run restored from a snapshot of the pause prints what the run resumed
+  // in place does.
+  GBTW_Module * module = wasm_bank();
+  ASSERT_NE(module, nullptr);
+  const char * source =
+      "use bank; use h; m = bank.money(7); a = bank.account(\"Ada\", [\"view\"], 1250); h.pause();\n"
+      "k = 0; while (k < 20) { k += 1; }\n"
+      "print(m + 1); print(\"|\"); print(a.balance); print(\"|\"); print(a);";
+  Options o;
+  o.template_mode = false;
+  GLTANG_Snapshot * snapshot = nullptr;
+  std::string resumed;
+  {
+    Host src(source, module, nullptr, o);
+    ASSERT_TRUE(src.made);
+    ASSERT_EQ(src.bound, GBTW_OK);
+    src.run();
+    ASSERT_TRUE(src.paused()) << src.result();
+    ASSERT_EQ(gltang_snapshot_take(src.execution, &snapshot), GLTANG_OK);
+    src.ran = grcore_resume(src.context, &src.outcome);
+    ASSERT_EQ(src.ran, GRCORE_OK);
+    ASSERT_EQ(src.outcome, GRCORE_OUTCOME_FINISHED) << src.result();
+    resumed = src.output();
+  }
+  EXPECT_NE(resumed.find("$8"), std::string::npos) << resumed;
+  EXPECT_NE(resumed.find("1250"), std::string::npos) << resumed;
+  {
+    Host dst(source, module, nullptr, o);
+    ASSERT_TRUE(dst.made);
+    ASSERT_EQ(dst.bound, GBTW_OK);
+    ASSERT_EQ(gltang_snapshot_restore(dst.execution, snapshot), GLTANG_OK);
+    dst.ran = grcore_resume(dst.context, &dst.outcome);
+    EXPECT_EQ(dst.ran, GRCORE_OK);
+    EXPECT_EQ(dst.outcome, GRCORE_OUTCOME_FINISHED) << dst.result();
+    EXPECT_EQ(dst.output(), resumed);
+  }
+  gltang_snapshot_release(snapshot);
+  gbtw_module_release(module);
 }
 
 // ---------------------------------------------------------------------------

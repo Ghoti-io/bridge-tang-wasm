@@ -202,7 +202,7 @@ static void directory_destroy(GRCORE_Context * context, void * value) {
 
 static const GRCORE_Key directory_key = GRCORE_KEY_INIT(
     "bridge-tang-wasm bindings", GRCORE_CARDINALITY_ONE, GRCORE_PHASE_NONE,
-    directory_destroy, NULL, NULL, NULL, NULL);
+    directory_destroy, NULL, NULL, NULL, NULL, NULL);
 
 /* The module's own context. The bridge is the engine that calls into the
  * module there: it runs no guest code of its own, so it has no frames to
@@ -729,16 +729,25 @@ static GLTANG_OpStatus t_cast(GLTANG_NativeCall * call, void * user,
   return op(call, user, GLTANG_TYPE_OP_CAST, &self, 1, ints, 1);
 }
 
-static bool snapshot_bytes(void * user, const void * bytes, size_t byte_count,
-    GLTANG_SnapshotWriter * writer) {
-  (void)user;
-  return gltang_snapshot_write(writer, bytes, byte_count) == GLTANG_OK;
+// A module's raw bytes are plain data, so their snapshot form is the bytes
+// themselves: written verbatim, and read back only at exactly that length.
+static GRCORE_Result encode_bytes(const GRCORE_HostType * type, const void * bytes,
+    uint8_t * out, size_t capacity, size_t * out_length) {
+  *out_length = type->byte_count;
+  if (capacity < type->byte_count) {
+    return GRCORE_ERR_LIMIT;
+  }
+  memcpy(out, bytes, type->byte_count);
+  return GRCORE_OK;
 }
 
-static bool restore_bytes(void * user, GLTANG_SnapshotReader * reader,
-    void * bytes, size_t byte_count) {
-  (void)user;
-  return gltang_snapshot_read(reader, bytes, byte_count) == GLTANG_OK;
+static GRCORE_Result decode_bytes(const GRCORE_HostType * type, const uint8_t * in,
+    size_t length, void * bytes) {
+  if (length != type->byte_count) {
+    return GRCORE_ERR_CORRUPT;
+  }
+  memcpy(bytes, in, length);
+  return GRCORE_OK;
 }
 
 static bool native_entry(GLTANG_NativeCall * call, void * user) {
@@ -1504,21 +1513,23 @@ static GBTW_Result build_type(GBTW_Module * m, size_t i, const GBTW_TypeSpec * s
   }
   static const GLWASM_HostValueType answer_results[2] = {I, R};
   static const GLWASM_HostValueType truthy_results[2] = {I, I};
-  GLTANG_TypeDescriptor d;
-  memset(&d, 0, sizeof(d));
-  d.size = sizeof(d);
-  d.name = spec->name;
-  d.version = spec->version;
-  d.slot_count = spec->slot_count;
-  d.byte_count = spec->byte_count;
-  d.thread_safe = true;
-  d.user = tm;
-  d.copy_semantics = spec->copy_semantics;
-  d.weak_slots = spec->weak_slots;
-  d.weak_slot_count = spec->weak_slot_count;
+  GLTANG_TypeDescriptor desc = GLTANG_TYPE_DESCRIPTOR_INIT;
+  GRCORE_HostType * h = &desc.header;
+  GLTANG_TypeTable * d = &desc.table;
+  h->name = spec->name;
+  h->version = spec->version;
+  h->slot_count = spec->slot_count;
+  h->byte_count = spec->byte_count;
+  // Every operation runs on whichever thread holds the context: the bridge
+  // has no thread-affine state of its own. A flag Tang does not know is left
+  // in, for the registry to refuse.
+  h->flags = spec->flags | GRCORE_HOST_TYPE_THREAD_SAFE;
+  h->user = tm;
+  h->weak_slots = spec->weak_slots;
+  h->weak_slot_count = spec->weak_slot_count;
   if (spec->byte_count) {
-    d.snapshot = snapshot_bytes;
-    d.restore = restore_bytes;
+    h->encode = encode_bytes;
+    h->decode = decode_bytes;
   }
   for (size_t o = 0; o < GLTANG_TYPE_OP_COUNT; ++o) {
     const char * name = spec->exports[o];
@@ -1542,43 +1553,43 @@ static GBTW_Result build_type(GBTW_Module * m, size_t i, const GBTW_TypeSpec * s
       return GBTW_ERR_OOM;
     }
     if (o != GLTANG_TYPE_OP_TRUTHY && o != GLTANG_TYPE_OP_COPY) {
-      d.resumable_ops |= 1u << o;
+      d->resumable_ops |= 1u << o;
     }
   }
   if (error) {
     error->operation = -1;
   }
   const char * const * e = (const char * const *)tm->exports;
-  d.add = e[GLTANG_TYPE_OP_ADD] ? t_add : NULL;
-  d.subtract = e[GLTANG_TYPE_OP_SUBTRACT] ? t_subtract : NULL;
-  d.multiply = e[GLTANG_TYPE_OP_MULTIPLY] ? t_multiply : NULL;
-  d.divide = e[GLTANG_TYPE_OP_DIVIDE] ? t_divide : NULL;
-  d.modulo = e[GLTANG_TYPE_OP_MODULO] ? t_modulo : NULL;
-  d.negate = e[GLTANG_TYPE_OP_NEGATE] ? t_negate : NULL;
-  d.less = e[GLTANG_TYPE_OP_LESS] ? t_less : NULL;
-  d.less_equal = e[GLTANG_TYPE_OP_LESS_EQUAL] ? t_less_equal : NULL;
-  d.greater = e[GLTANG_TYPE_OP_GREATER] ? t_greater : NULL;
-  d.greater_equal = e[GLTANG_TYPE_OP_GREATER_EQUAL] ? t_greater_equal : NULL;
-  d.equal = e[GLTANG_TYPE_OP_EQUAL] ? t_equal : NULL;
-  d.not_equal = e[GLTANG_TYPE_OP_NOT_EQUAL] ? t_not_equal : NULL;
-  d.attribute_get = e[GLTANG_TYPE_OP_ATTRIBUTE_GET] ? t_attribute_get : NULL;
-  d.attribute_set = e[GLTANG_TYPE_OP_ATTRIBUTE_SET] ? t_attribute_set : NULL;
-  d.index_get = e[GLTANG_TYPE_OP_INDEX_GET] ? t_index_get : NULL;
-  d.index_set = e[GLTANG_TYPE_OP_INDEX_SET] ? t_index_set : NULL;
-  d.slice = e[GLTANG_TYPE_OP_SLICE] ? t_slice : NULL;
-  d.iterator_begin = e[GLTANG_TYPE_OP_ITERATOR_BEGIN] ? t_iterator_begin : NULL;
-  d.iterator_next = e[GLTANG_TYPE_OP_ITERATOR_NEXT] ? t_iterator_next : NULL;
-  d.call = e[GLTANG_TYPE_OP_CALL] ? t_call : NULL;
-  d.cast = e[GLTANG_TYPE_OP_CAST] ? t_cast : NULL;
-  d.truthy = e[GLTANG_TYPE_OP_TRUTHY] ? t_truthy : NULL;
-  d.print = e[GLTANG_TYPE_OP_PRINT] ? t_print : NULL;
-  d.to_string = e[GLTANG_TYPE_OP_TO_STRING] ? t_to_string : NULL;
-  d.copy = e[GLTANG_TYPE_OP_COPY] ? t_copy : NULL;
-  if (d.resumable_ops) {
-    d.continuations = continuations;
-    d.continuation_count = 1;
+  d->add = e[GLTANG_TYPE_OP_ADD] ? t_add : NULL;
+  d->subtract = e[GLTANG_TYPE_OP_SUBTRACT] ? t_subtract : NULL;
+  d->multiply = e[GLTANG_TYPE_OP_MULTIPLY] ? t_multiply : NULL;
+  d->divide = e[GLTANG_TYPE_OP_DIVIDE] ? t_divide : NULL;
+  d->modulo = e[GLTANG_TYPE_OP_MODULO] ? t_modulo : NULL;
+  d->negate = e[GLTANG_TYPE_OP_NEGATE] ? t_negate : NULL;
+  d->less = e[GLTANG_TYPE_OP_LESS] ? t_less : NULL;
+  d->less_equal = e[GLTANG_TYPE_OP_LESS_EQUAL] ? t_less_equal : NULL;
+  d->greater = e[GLTANG_TYPE_OP_GREATER] ? t_greater : NULL;
+  d->greater_equal = e[GLTANG_TYPE_OP_GREATER_EQUAL] ? t_greater_equal : NULL;
+  d->equal = e[GLTANG_TYPE_OP_EQUAL] ? t_equal : NULL;
+  d->not_equal = e[GLTANG_TYPE_OP_NOT_EQUAL] ? t_not_equal : NULL;
+  d->attribute_get = e[GLTANG_TYPE_OP_ATTRIBUTE_GET] ? t_attribute_get : NULL;
+  d->attribute_set = e[GLTANG_TYPE_OP_ATTRIBUTE_SET] ? t_attribute_set : NULL;
+  d->index_get = e[GLTANG_TYPE_OP_INDEX_GET] ? t_index_get : NULL;
+  d->index_set = e[GLTANG_TYPE_OP_INDEX_SET] ? t_index_set : NULL;
+  d->slice = e[GLTANG_TYPE_OP_SLICE] ? t_slice : NULL;
+  d->iterator_begin = e[GLTANG_TYPE_OP_ITERATOR_BEGIN] ? t_iterator_begin : NULL;
+  d->iterator_next = e[GLTANG_TYPE_OP_ITERATOR_NEXT] ? t_iterator_next : NULL;
+  d->call = e[GLTANG_TYPE_OP_CALL] ? t_call : NULL;
+  d->cast = e[GLTANG_TYPE_OP_CAST] ? t_cast : NULL;
+  d->truthy = e[GLTANG_TYPE_OP_TRUTHY] ? t_truthy : NULL;
+  d->print = e[GLTANG_TYPE_OP_PRINT] ? t_print : NULL;
+  d->to_string = e[GLTANG_TYPE_OP_TO_STRING] ? t_to_string : NULL;
+  d->copy = e[GLTANG_TYPE_OP_COPY] ? t_copy : NULL;
+  if (d->resumable_ops) {
+    d->continuations = continuations;
+    d->continuation_count = 1;
   }
-  GLTANG_Result added = gltang_type_registry_add(m->registry, &d, &tm->type);
+  GLTANG_Result added = gltang_type_registry_add(m->registry, &desc, &tm->type);
   if (added != GLTANG_OK) {
     if (error) {
       error->tang = added;

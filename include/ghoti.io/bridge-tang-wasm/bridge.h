@@ -229,11 +229,16 @@ typedef enum GBTW_BindFlags {
  */
 typedef struct GBTW_TypeSpec {
   size_t size;                  ///< `sizeof(GBTW_TypeSpec)` as the host compiled it.
-  const char * name;            ///< The Tang type name (::GLTANG_TypeDescriptor::name). Copied.
+  const char * name;            ///< The Tang type name (`GRCORE_HostType::name`). Copied.
   uint32_t version;             ///< Its version.
   uint32_t slot_count;          ///< Value slots per instance.
   uint32_t byte_count;          ///< Raw bytes per instance: plain data, copied verbatim into a snapshot.
-  uint32_t copy_semantics;      ///< A ::GLTANG_CopySemantics.
+  /**
+   * `GRCORE_HOST_TYPE_VALUE` for a value type (copied wherever an array or a
+   * map is copied), or 0 for a reference type. The bridge adds
+   * `GRCORE_HOST_TYPE_THREAD_SAFE` itself; any other bit is refused.
+   */
+  uint32_t flags;
   const uint32_t * weak_slots;  ///< Weak slot indices, or NULL. Copied.
   size_t weak_slot_count;       ///< Entries of `weak_slots`.
   /** The export that implements each operation (indexed by ::GLTANG_TypeOp), or NULL. Copied. */
